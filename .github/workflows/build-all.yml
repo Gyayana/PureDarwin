@@ -1,0 +1,218 @@
+name: Build all images
+
+on:
+  #  Don't enable due to workflow limits & schedule can only run on the default branch
+  #  pull_request:
+  #    branches: [upstream-xnu-12377]
+  #  push:
+  #    branches: [upstream-xnu-12377]
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: 'Target preset'
+        required: true
+        default: 'core'
+        type: choice
+        options:
+          - core        # every non-GPU image (minimal/wayland/board/…), enumerated dynamically
+          - gpu         # image, image-sb, image-nvidia
+          - cross       # riscv64 / wasm32 / armv6 / mingw / wsl bundles
+          - all         # core + gpu + cross + tests
+          - custom      # explicit target refs below
+      targets:
+        description: 'Custom: comma-separated flake refs (e.g. packages.x86_64-linux.image-minimal, tests.cg)'
+        required: false
+        default: ''
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}-${{ inputs.preset }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SYSTEM: x86_64-linux
+  NIX_CONFIG: experimental-features = nix-command flakes
+  CACHIX_CACHE: pd-devs-cicdlabs
+
+jobs:
+  # ---- Plan: enumerate targets dynamically from the flake itself -----------------
+  # No static name lists: presets are filters evaluated against the real export
+  # table, so upstream refactors (GPU merge, tests move, wsl relocation) can't
+  # leave ghost targets behind.
+  plan:
+    name: Plan targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Enumerate targets for preset
+        id: plan
+        env:
+          PRESET: ${{ inputs.preset }}
+          CUSTOM: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+
+          isImg='n: v: (builtins.match "image.*" n != null && n != "image-viewer") || builtins.match "(ramdisk|netboot|bootimg)-.*" n != null || n == "iso-installer"'
+          # pure-builtins filterAttrs — the target sets have no `lib` member
+          fAttrs='f: s: builtins.removeAttrs s (builtins.filter (n: !f n s.${n}) (builtins.attrNames s))'
+
+          names() {
+            # $1 = flake attrpath of a set, $2 = --apply filter over that set.
+            # Tolerant: branches differ in flake structure (old flakes have no
+            # tests / pd scopes / gpu trio), a missing attrpath just means no
+            # targets from this block — warn and move on.
+            if ! out=$(nix eval --json ".#$1" --apply "$2" 2>&1); then
+              echo "::warning::enumeration of '$1' failed, skipping block"
+              head -3 <<<"$out" | sed 's/^/  /'
+              return 0
+            fi
+            jq -r '.[]' <<<"$out" 2>/dev/null || true
+          }
+
+          # collect "name<TAB>attrpath" pairs, deduped
+          : > targets.tsv
+          case "$PRESET" in
+            core)
+              # every image on the linux export table except the GPU trio
+              names "packages.$SYSTEM" \
+                "ps: builtins.attrNames (builtins.removeAttrs ($fAttrs ($isImg) ps) [ \"image\" \"image-sb\" \"image-nvidia\" ])" \
+                | while read -r n; do printf '%s\tpackages.%s.%s\n' "$n" "$SYSTEM" "$n" >> targets.tsv; done
+              ;;
+            gpu)
+              for n in image image-sb image-nvidia; do
+                printf '%s\tpackages.%s.%s\n' "$n" "$SYSTEM" "$n" >> targets.tsv
+              done
+              ;;
+            cross)
+              # riscv64 / wasm32 / armv6 scopes, mingw toolchain, wsl bundles —
+              # all read from wherever they live today, no hardcoded paths
+              for scope in riscv64 wasm32 armv6; do
+                names "legacyPackages.$SYSTEM.pd.$scope" "ps: builtins.attrNames (builtins.removeAttrs ps [ \"recurseForDerivations\" ])" \
+                  | while read -r n; do printf '%s\tlegacyPackages.%s.pd.%s.%s\n' "$scope-$n" "$SYSTEM" "$scope" "$n" >> targets.tsv; done
+              done
+              names "packages.$SYSTEM" 'ps: builtins.attrNames ($fAttrs (n: _: builtins.match "mingw-.*" n != null) ps)' \
+                | while read -r n; do printf '%s\tpackages.%s.%s\n' "$n" "$SYSTEM" "$n" >> targets.tsv; done
+              for n in wsl wsl-debug; do
+                printf '%s\tlegacyPackages.%s.pd.x86_64.%s\n' "$n" "$SYSTEM" "$n" >> targets.tsv
+              done
+              ;;
+            all)
+              # core + gpu
+              names "packages.$SYSTEM" "ps: builtins.attrNames ($fAttrs ($isImg) ps)" \
+                | while read -r n; do printf '%s\tpackages.%s.%s\n' "$n" "$SYSTEM" "$n" >> targets.tsv; done
+              # tests (they live under legacyPackages.<system>.tests)
+              names "legacyPackages.$SYSTEM.tests" 'ps: builtins.attrNames ps' \
+                | while read -r n; do printf '%s\tlegacyPackages.%s.tests.%s\n' "test-$n" "$SYSTEM" "$n" >> targets.tsv; done
+              # cross
+              for scope in riscv64 wasm32 armv6; do
+                names "legacyPackages.$SYSTEM.pd.$scope" 'ps: builtins.attrNames ps' \
+                  | while read -r n; do printf '%s\tlegacyPackages.%s.pd.%s.%s\n' "$scope-$n" "$SYSTEM" "$scope" "$n" >> targets.tsv; done
+              done
+              for n in wsl wsl-debug; do
+                printf '%s\tlegacyPackages.%s.pd.x86_64.%s\n' "$n" "$SYSTEM" "$n" >> targets.tsv
+              done
+              ;;
+            custom)
+              IFS=',' read -ra REFS <<< "$CUSTOM"
+              for ref in "${REFS[@]}"; do
+                ref="$(echo "$ref" | xargs)"   # trim spaces
+                [ -z "$ref" ] && continue
+                printf '%s\t%s\n' "${ref##*.}" "$ref" >> targets.tsv
+              done
+              ;;
+          esac
+
+          sort -u -o targets.tsv targets.tsv
+          echo "Targets before eval gate: $(wc -l < targets.tsv)"
+          cat targets.tsv
+
+      - name: Eval gate (drvPath only, no building)
+        id: gate
+        run: |
+          set -euo pipefail
+          : > matrix.jsonl
+          failed=0
+          while IFS=$'\t' read -r name ref; do
+            if nix eval --raw ".#$ref.drvPath" > drv.txt 2>eval-err.log; then
+              printf '{"target":"%s","ref":"%s","drv":%s}\n' "$name" "$ref" "$(jq -R . drv.txt)" >> matrix.jsonl
+            else
+              echo "::warning::target $name ($ref) failed eval, skipped"
+              tail -5 eval-err.log || true
+              failed=$((failed+1))
+            fi
+          done < targets.tsv
+          echo "Eval gate: $(( $(wc -l < targets.tsv) - failed )) passed, $failed skipped"
+          if [ ! -s matrix.jsonl ]; then
+            echo "::error::no targets survived the eval gate"
+            exit 1
+          fi
+
+      - name: Emit matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          json="$(jq -sc '{include: .}' matrix.jsonl | jq -c .)"
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "$json"
+
+  # ---- Build: one job per surviving target --------------------------------------
+  build:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CACHIX_SIGNING_KEY: ${{ secrets.CACHIX_SIGNING_KEY }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Build ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          nix build -L ".#${{ matrix.ref }}"
+          readlink result > out-path.txt
+
+      - name: Compress outputs (zstd -22)
+        run: |
+          set -euo pipefail
+          tar --use-compress-program='zstd -22 --ultra -T0 --long=31' \
+              -C result -cf "${{ matrix.target }}.tar.zst" .
+          ls -lh "${{ matrix.target }}.tar.zst"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ matrix.target }}.tar.zst
+          compression-level: 0        # already zstd-compressed, don't re-zip it
+          if-no-files-found: error
+
+      - name: Push to Cachix (skipped when key is absent)
+        if: env.CACHIX_SIGNING_KEY != ''
+        run: |
+          nix profile install nixpkgs#cachix --accept-flake-config
+          cachix push "$CACHIX_CACHE" "$(cat out-path.txt)"
